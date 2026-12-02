@@ -85,7 +85,7 @@ spec:
             fieldRef:
               fieldPath: metadata.annotations['olm.targetNamespaces']
         - name: KUBEVIRT_VERSION
-          value: v1.8.2
+          value: v1.10.0
         image: {{ .Values.images.tags.virtOperatorImage }}
         imagePullPolicy: IfNotPresent
         livenessProbe:
@@ -118,6 +118,7 @@ spec:
           capabilities:
             drop:
             - ALL
+          readOnlyRootFilesystem: true
           seccompProfile:
             type: RuntimeDefault
         terminationMessagePolicy: FallbackToLogsOnError

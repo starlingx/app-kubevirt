@@ -27,11 +27,62 @@ HELM_NS_CDI = 'cdi'
 HELM_RELEASE_NS = 'kube-system'
 
 HELM_VIRTCTL_DIR = '/var/opt/kubevirt/'
-HELM_VIRTCTL_FILE_NAME = 'virtctl-v1.8.2-linux-amd64'
+HELM_VIRTCTL_FILE_NAME = 'virtctl-v1.10.0-linux-amd64'
 HELM_VIRTCTL_LINK_NAME = 'virtctl'
 HELM_VIRTCTL_PATH = HELM_VIRTCTL_DIR + HELM_VIRTCTL_FILE_NAME
 HELM_VIRTCTL_BIN_DIR = '/home/sysadmin/bin/'
 HELM_VIRTCTL_LINK_PATH = HELM_VIRTCTL_BIN_DIR + HELM_VIRTCTL_LINK_NAME
+
+# Resources created by a newer virt-operator that an older virt-operator
+# cannot remove on its own during a downgrade.
+#
+# CRDs whose storage version is newer than any version known by the older
+# releases, mapped to that newer version. Once it is listed in the CRD
+# status.storedVersions the API server refuses any CRD update that drops it
+# from spec.versions, so the older operator fails with "must remain in
+# spec.versions" and the KubeVirt CR never reaches the target version.
+# Deleting the CRD lets the older operator recreate it, or drop it if it
+# does not know the CRD.
+# - export.kubevirt.io: v1 in KubeVirt v1.10, v1beta1 up to v1.8.
+# - backup.kubevirt.io: v1beta1 in KubeVirt v1.10, v1alpha1 in v1.8 and
+#   absent in v1.7.
+KUBEVIRT_EXPORT_CRD = 'virtualmachineexports.export.kubevirt.io'
+KUBEVIRT_BACKUP_CRD = 'virtualmachinebackups.backup.kubevirt.io'
+KUBEVIRT_BACKUP_TRACKER_CRD = (
+    'virtualmachinebackuptrackers.backup.kubevirt.io')
+KUBEVIRT_NEWER_STORAGE_CRDS = {
+    KUBEVIRT_EXPORT_CRD: 'v1',
+    KUBEVIRT_BACKUP_CRD: 'v1beta1',
+    KUBEVIRT_BACKUP_TRACKER_CRD: 'v1beta1',
+}
+
+# The newer virt-operator recreates the resources above within seconds of
+# their deletion, so it must be stopped first. The target chart recreates
+# the Deployment with the older operator image when the downgrade applies.
+KUBEVIRT_OPERATOR_DEPLOYMENT = 'virt-operator'
+KUBEVIRT_OPERATOR_POD_SELECTOR = 'kubevirt.io=virt-operator'
+KUBEVIRT_OPERATOR_STOP_TIMEOUT = 120  # seconds
+
+# Validating webhook served by virt-operator with failurePolicy Fail. While
+# no operator pod is ready, every update of the KubeVirt CR is rejected, so
+# the target chart cannot patch the CR. The older operator recreates it.
+KUBEVIRT_OPERATOR_WEBHOOK = 'virt-operator-validator'
+
+# The newer virt-operator always deploys virt-exportproxy; the older one
+# only with the VMExport feature gate. The older operator deletes the
+# Deployment but never PodDisruptionBudgets, so this one is left behind.
+KUBEVIRT_EXPORTPROXY_PDB = 'virt-exportproxy-pdb'
+
+# Secrets managed by the newer virt-operator that are not listed in the
+# resourceNames of the older virt-operator Role. The older operator is
+# forbidden to delete them, which leaves the KubeVirt CR degraded.
+KUBEVIRT_NEWER_ONLY_SECRETS = [
+    'kubevirt-backup-ca',
+    'kubevirt-virt-handler-monitoring-client-certs',
+    'kubevirt-virt-template-api-certs',
+    'kubevirt-virt-template-webhook-certs',
+    'kubevirt-virt-template-controller-metrics-certs',
+]
 
 CDI_CERTIFICATE_ROTATE_CA_DURATION = '8760h'
 CDI_CERTIFICATE_ROTATE_CA_RENEW_BEFORE = '4380h'

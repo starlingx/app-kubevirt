@@ -13,4 +13,5 @@ metadata:
   labels:
     app.starlingx.io/component: platform
     cdi.kubevirt.io: ''
+    pod-security.kubernetes.io/enforce: privileged
   name: cdi

@@ -16,13 +16,13 @@ featureGates:
 imagePullSecrets: default-registry-key
 images:
   tags:
-    cdiApiServerImage: quay.io/kubevirt/cdi-apiserver:v1.65.0
-    cdiClonerImage: quay.io/kubevirt/cdi-cloner:v1.65.0
-    cdiControllerImage: quay.io/kubevirt/cdi-controller:v1.65.0
-    cdiImporterImage: quay.io/kubevirt/cdi-importer:v1.65.0
-    cdiOperatorImage: quay.io/kubevirt/cdi-operator:v1.65.0
-    cdiUploadProxyImage: quay.io/kubevirt/cdi-uploadproxy:v1.65.0
-    cdiUploadServerImage: quay.io/kubevirt/cdi-uploadserver:v1.65.0
+    cdiApiServerImage: quay.io/kubevirt/cdi-apiserver:v1.66.1
+    cdiClonerImage: quay.io/kubevirt/cdi-cloner:v1.66.1
+    cdiControllerImage: quay.io/kubevirt/cdi-controller:v1.66.1
+    cdiImporterImage: quay.io/kubevirt/cdi-importer:v1.66.1
+    cdiOperatorImage: quay.io/kubevirt/cdi-operator:v1.66.1
+    cdiUploadProxyImage: quay.io/kubevirt/cdi-uploadproxy:v1.66.1
+    cdiUploadServerImage: quay.io/kubevirt/cdi-uploadserver:v1.66.1
 replicas: 1
 resources:
   requests:

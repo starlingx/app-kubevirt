@@ -9,6 +9,7 @@
 """ System inventory App lifecycle operator."""
 
 import os
+import time
 import yaml
 
 from oslo_log import log as logging
@@ -32,6 +33,8 @@ class KubeVirtAppLifecycleOperator(base.AppLifecycleOperator):
 
     :param base.AppLifecycleOperator: The base class to inherit from.
     """
+    _kube = None
+
     def app_lifecycle_actions(self, context, conductor_obj, app_op, app, hook_info):
         """Perform lifecycle actions for an operation
 
@@ -159,6 +162,9 @@ class KubeVirtAppLifecycleOperator(base.AppLifecycleOperator):
     def pre_downgrade(self, hook_info):
         """Block kubevirt-app downgrade if VMs are running.
 
+        Also removes the resources created by the newer virt-operator that
+        the older one cannot clean up (see _remove_newer_release_resources).
+
         Ghost record checkpoint files written by a newer virt-handler may use
         normalized socket paths (filepath.Clean). An older virt-handler that
         lacks this normalization will fail the raw string comparison in
@@ -187,64 +193,224 @@ class KubeVirtAppLifecycleOperator(base.AppLifecycleOperator):
             LOG.error(msg)
             raise RuntimeError(msg)
 
+        self._remove_newer_release_resources(from_version, to_version)
+
         self._transfer_cdi_ownership(app_constants.HELM_APP_KUBEVIRT)
-
-        # Suspend the standalone cdi HelmRelease first to prevent it
-        # from recreating resources after we delete them below.
-        LOG.info(f"{app_constants.HELM_APP_KUBEVIRT} app: Suspending "
-                 f"cdi HelmRelease reconciliation")
-        cmd = [
-            'kubectl', '--kubeconfig', kubernetes.KUBERNETES_ADMIN_CONF,
-            'patch', 'helmrelease', app_constants.HELM_APP_CDI,
-            '-n', app_constants.HELM_RELEASE_NS, '--type=merge',
-            '-p', '{"spec":{"suspend":true}}'
-        ]
-        stdout, stderr = cutils.trycmd(*cmd)
-        LOG.info(f"{app_constants.HELM_APP_KUBEVIRT} app: suspended cdi "
-                 f"HelmRelease: stdout={stdout} stderr={stderr}")
-
-        # Delete cdi-operator first and wait for termination so it cannot
-        # recreate deployments after we remove them. Then delete the rest.
-        # The 26.10 cdi chart introduces incompatible spec changes (probes,
-        # selectors) that cannot be resolved by Helm 3-way merge.
-        LOG.info(f"{app_constants.HELM_APP_KUBEVIRT} app: Deleting CDI "
-                 f"deployments for clean downgrade")
-        cmd = [
-            'kubectl', '--kubeconfig', kubernetes.KUBERNETES_ADMIN_CONF,
-            'delete', 'deploy', 'cdi-operator',
-            '-n', app_constants.HELM_NS_CDI, '--ignore-not-found',
-            '--wait=true'
-        ]
-        cutils.trycmd(*cmd)
-        cmd = [
-            'kubectl', '--kubeconfig', kubernetes.KUBERNETES_ADMIN_CONF,
-            'delete', 'deploy', 'cdi-apiserver',
-            'cdi-deployment', 'cdi-uploadproxy',
-            '-n', app_constants.HELM_NS_CDI, '--ignore-not-found'
-        ]
-        cutils.trycmd(*cmd)
-
-        # Clear CDI CR status so the older operator can reconcile.
-        # Without this, the operator refuses with "operator downgraded".
-        cmd = [
-            'kubectl', '--kubeconfig', kubernetes.KUBERNETES_ADMIN_CONF,
-            'patch', 'cdis.cdi.kubevirt.io', 'cdi', '--type=json',
-            '-p', '[{"op":"replace","path":"/status/observedVersion","value":""},'
-                  '{"op":"replace","path":"/status/operatorVersion","value":""}]'
-        ]
-        cutils.trycmd(*cmd)
-
-        # Delete the cdi HelmRelease since older releases are unaware
-        # of it and would leave it orphaned in kube-system.
-        cmd = [
-            'kubectl', '--kubeconfig', kubernetes.KUBERNETES_ADMIN_CONF,
-            'delete', 'helmrelease', app_constants.HELM_APP_CDI,
-            '-n', app_constants.HELM_RELEASE_NS, '--ignore-not-found'
-        ]
-        cutils.trycmd(*cmd)
+        self._remove_standalone_cdi_release()
 
         LOG.info(f"Pre-downgrade check passed: no active VMIs found, "
                  f"proceeding with downgrade to {to_version}")
+
+    def _remove_standalone_cdi_release(self):
+        """Hand CDI back to kubevirt-app and drop the standalone cdi release.
+
+        The newer app ships CDI as its own cdi HelmRelease; the older app
+        manages CDI from the kubevirt-app chart. The cdi HelmRelease is
+        suspended first so it cannot recreate what is deleted next.
+
+        The newer cdi chart introduces incompatible spec changes (probes,
+        selectors) that Helm 3-way merge cannot resolve, so the CDI
+        deployments are deleted (cdi-operator first, waited on) and the
+        older chart recreates them. The CDI CR status is cleared, otherwise
+        the older operator refuses with "operator downgraded".
+
+        Older releases do not know about the cdi release, so its
+        HelmRelease, HelmChart and Helm release secrets are removed. The
+        secrets are deleted directly, not with helm uninstall, which would
+        also delete the CDI resources now owned by kubevirt-app. Left in
+        place, a later 'helm uninstall cdi' would take CDI down.
+        """
+        cdi = app_constants.HELM_APP_CDI
+        release_ns = app_constants.HELM_RELEASE_NS
+        cdi_ns = app_constants.HELM_NS_CDI
+
+        helmrelease = (constants.FLUXCD_CRD_HELM_REL_GROUP, constants.FLUXCD_CRD_HELM_REL_VERSION,
+                       release_ns, constants.FLUXCD_CRD_HELM_REL_PLURAL, cdi)
+
+        self._kube_call('suspended cdi HelmRelease', 'patch_custom_resource',
+                        *helmrelease, {'spec': {'suspend': True}})
+        LOG.info(f"{app_constants.HELM_APP_KUBEVIRT} app: Deleting CDI "
+                 f"deployments for clean downgrade")
+        for deployment in ('cdi-operator', 'cdi-apiserver', 'cdi-deployment',
+                           'cdi-uploadproxy'):
+            self._kube_call(f'deleted {deployment}', 'delete_custom_resource',
+                            'apps', 'v1', cdi_ns, 'deployments', deployment)
+            if deployment == 'cdi-operator':
+                self._kube_wait_gone(deployment, 'get_custom_resource', 'apps',
+                                     'v1', cdi_ns, 'deployments', deployment)
+        self._kube_call('cleared CDI CR status', 'apply_clusterwide_custom_resource',
+                        'cdi.kubevirt.io', 'v1beta1', 'cdis', 'cdi',
+                        {'status': {'observedVersion': '', 'operatorVersion': ''}})
+        self._kube_call('deleted cdi HelmRelease', 'delete_custom_resource',
+                        *helmrelease)
+        self._kube_call('deleted cdi HelmChart', 'delete_custom_resource',
+                        constants.FLUXCD_CRD_HELM_CHART_GROUP,
+                        constants.FLUXCD_CRD_HELM_CHART_VERSION, release_ns,
+                        constants.FLUXCD_CRD_HELM_CHART_PLURAL,
+                        f'{release_ns}-{cdi}')
+        for secret in self._kube_call('listed secrets', 'kube_list_secret', release_ns) or []:
+            labels = secret.metadata.labels or {}
+            if labels.get('owner') == 'helm' and labels.get('name') == cdi:
+                self._kube_call('deleted cdi Helm release secret', 'kube_delete_secret',
+                                secret.metadata.name, release_ns)
+
+    def _get_crd_objects(self, crd):
+        """List the objects of a CRD in all namespaces.
+
+        :param crd: CRD name
+        :return: list of 'namespace/name' strings, empty if the CRD is
+                 absent or no object exists
+        """
+        crd_obj = self._kube_call(f'read CRD {crd}', 'get_custom_resource_definition', crd)
+        if crd_obj is None:
+            return []
+        version = next(v.name for v in crd_obj.spec.versions if v.storage)
+        items = self._kube_call(f'{crd} objects', 'list_custom_resources', crd_obj.spec.group,
+                                version, crd_obj.spec.names.plural) or []
+        return [f"{i['metadata'].get('namespace')}/{i['metadata']['name']}"
+                for i in items]
+
+    def _crd_has_stored_version(self, crd, version):
+        """Tell whether a CRD lists a version in status.storedVersions.
+
+        :param crd: CRD name
+        :param version: API version to look for
+        :return: True if the CRD exists and stores that version
+        """
+        crd_obj = self._kube_call(f'{crd} storedVersions', 'get_custom_resource_definition', crd)
+        if crd_obj is None or crd_obj.status is None:
+            return False
+        return version in (crd_obj.status.stored_versions or [])
+
+    def _remove_newer_release_resources(self, from_version, to_version):
+        """Remove resources the older virt-operator cannot clean up.
+
+        The older virt-operator cannot finish a downgrade while it finds
+        resources created by the newer one:
+
+        - CRDs in KUBEVIRT_NEWER_STORAGE_CRDS list a newer API version in
+          status.storedVersions, so the API server rejects the older CRD
+          that drops it. Deleting the CRD lets the older operator recreate
+          it, or leave it out if it does not know it. The decision is taken
+          from the CRD state, not from the target version, so the same
+          steps serve every older release. Objects of these CRDs would be
+          lost with the CRD, so the downgrade is blocked while any exist.
+        - Secrets that are not in the resourceNames of the older operator
+          Role cannot be deleted by it, which leaves the KubeVirt CR
+          degraded.
+
+        The newer virt-operator is still running when this hook is called
+        and recreates the CRDs and the secrets within seconds, so it is
+        stopped before anything is deleted (see _stop_newer_operator).
+
+        :param from_version: app version being downgraded from
+        :param to_version: app version being downgraded to
+        :raises RuntimeError: if objects of those CRDs exist
+        """
+        crds = app_constants.KUBEVIRT_NEWER_STORAGE_CRDS
+        objects = [f"{crd} {obj}" for crd in crds
+                   for obj in self._get_crd_objects(crd)]
+        if objects:
+            msg = (f"Cannot downgrade {app_constants.HELM_APP_KUBEVIRT} from "
+                   f"{from_version} to {to_version} while objects of CRDs "
+                   f"the older release cannot keep exist: "
+                   f"{', '.join(objects)}. Delete them (kubectl delete "
+                   f"<crd> <name> -n <namespace>), then retry the "
+                   f"downgrade.")
+            LOG.error(msg)
+            raise RuntimeError(msg)
+
+        self._stop_newer_operator()
+
+        for crd, version in crds.items():
+            if self._crd_has_stored_version(crd, version):
+                self._kube_call(f'deleted CRD {crd} storing {version}',
+                                'delete_custom_resource_definition', crd)
+                self._kube_wait_gone(f'CRD {crd}', 'get_custom_resource_definition', crd)
+
+        for secret in app_constants.KUBEVIRT_NEWER_ONLY_SECRETS:
+            self._kube_call(f'deleted secret {secret}', 'kube_delete_secret',
+                            secret, app_constants.HELM_NS_KUBEVIRT)
+
+    def _kube_call(self, action, method, *args):
+        """Call a sysinv KubeOperator method, log it and never raise.
+
+        :param action: description used in the log message
+        :param method: KubeOperator method name
+        :param args: method arguments
+        :return: what the method returns, None on error
+        """
+        if self._kube is None:
+            self._kube = kubernetes.KubeOperator()
+        try:
+            result = getattr(self._kube, method)(*args)
+        except Exception as error:  # pylint: disable=broad-except
+            LOG.warning(f"{app_constants.HELM_APP_KUBEVIRT} app: {action} "
+                        f"failed: {error}")
+            return None
+        LOG.info(f"{app_constants.HELM_APP_KUBEVIRT} app: {action}")
+        return result
+
+    def _kube_wait_gone(self, what, method, *args):
+        """Poll a KubeOperator getter until it finds nothing, like kubectl wait."""
+        deadline = time.time() + app_constants.KUBEVIRT_OPERATOR_STOP_TIMEOUT
+        while self._kube_call(f'{what} still present', method, *args) and \
+                time.time() < deadline:
+            time.sleep(2)
+
+    def _stop_newer_operator(self):
+        """Stop the newer virt-operator before its resources are removed.
+
+        A running newer operator recreates the CRD and the secrets deleted
+        next, so:
+
+        1. The kubevirt-app HelmRelease is suspended and checked. The
+           framework suspend is not enough: on a rollback a reconcile
+           already in flight ran a drift correction and brought the
+           deleted operator back three seconds later.
+        2. The virt-operator Deployment is deleted and its pods awaited.
+        3. The virt-operator-validator webhook is deleted. It has
+           failurePolicy Fail and, with no pod behind it, rejects the
+           KubeVirt CR patch done by the target chart.
+
+        The target chart apply resumes the HelmRelease and recreates the
+        Deployment with the older image, which recreates the webhook.
+
+        :raises RuntimeError: if the HelmRelease cannot be suspended
+        """
+        helmrelease = (constants.FLUXCD_CRD_HELM_REL_GROUP, constants.FLUXCD_CRD_HELM_REL_VERSION,
+                       app_constants.HELM_RELEASE_NS, constants.FLUXCD_CRD_HELM_REL_PLURAL,
+                       app_constants.HELM_APP_KUBEVIRT)
+        namespace = app_constants.HELM_NS_KUBEVIRT
+        operator = app_constants.KUBEVIRT_OPERATOR_DEPLOYMENT
+
+        self._kube_call('suspended HelmRelease', 'patch_custom_resource',
+                        *helmrelease, {'spec': {'suspend': True}})
+        suspended = self._kube_call('HelmRelease suspend',
+                                    'get_custom_resource', *helmrelease)
+        if not suspended or \
+                suspended.get('spec', {}).get('suspend') is not True:
+            msg = (f"Cannot downgrade {app_constants.HELM_APP_KUBEVIRT}: "
+                   f"failed to suspend its HelmRelease, so FluxCD would "
+                   f"recreate the newer {operator}.")
+            LOG.error(msg)
+            raise RuntimeError(msg)
+
+        # KubeOperator has no Deployment delete and its policy client still
+        # targets policy/v1beta1, so the generic call is used for both.
+        self._kube_call(f'deleted {operator} deployment',
+                        'delete_custom_resource', 'apps', 'v1', namespace,
+                        'deployments', operator)
+        self._kube_wait_gone(f'{operator} pods', 'kube_get_pods_by_selector',
+                             namespace,
+                             app_constants.KUBEVIRT_OPERATOR_POD_SELECTOR, '')
+        self._kube_call(f'deleted {app_constants.KUBEVIRT_OPERATOR_WEBHOOK}',
+                        'kube_delete_validating_webhook_configuration',
+                        app_constants.KUBEVIRT_OPERATOR_WEBHOOK)
+        self._kube_call(f'deleted {app_constants.KUBEVIRT_EXPORTPROXY_PDB}',
+                        'delete_custom_resource', 'policy', 'v1', namespace,
+                        'poddisruptionbudgets',
+                        app_constants.KUBEVIRT_EXPORTPROXY_PDB)
 
     def _get_active_vmis(self):
         """Query Kubernetes for VMIs in active phases.

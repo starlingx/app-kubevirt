@@ -15,15 +15,18 @@ featureGates:
 imagePullSecrets: default-registry-key
 images:
   tags:
-    virtApiImage: quay.io/kubevirt/virt-api:v1.8.2
-    virtControllerImage: quay.io/kubevirt/virt-controller:v1.8.2
-    virtCtlImage: docker.io/starlingx/stx-kubevirt-app:stx.13.0-v1.8.2-2-trixie
-    virtHandlerImage: quay.io/kubevirt/virt-handler:v1.8.2
-    virtLauncherImage: quay.io/kubevirt/virt-launcher:v1.8.2
-    virtOperatorImage: quay.io/kubevirt/virt-operator:v1.8.2
+    virtApiImage: quay.io/kubevirt/virt-api:v1.10.0
+    virtControllerImage: quay.io/kubevirt/virt-controller:v1.10.0
+    virtCtlImage: docker.io/starlingx/stx-kubevirt-app:stx.14.0-v1.10.0-trixie
+    virtExportProxyImage: quay.io/kubevirt/virt-exportproxy:v1.10.0
+    virtHandlerImage: quay.io/kubevirt/virt-handler:v1.10.0
+    virtLauncherImage: quay.io/kubevirt/virt-launcher:v1.10.0
+    virtOperatorImage: quay.io/kubevirt/virt-operator:v1.10.0
+    virtTemplateApiServerImage: quay.io/kubevirt/virt-template-apiserver:v0.3.0
+    virtTemplateControllerImage: quay.io/kubevirt/virt-template-controller:v0.3.0
 readinessProbePort: 8443
 replicas: 1
 resources:
   requests:
     memory: 400Mi
-version: v1.8.2
+version: v1.10.0
